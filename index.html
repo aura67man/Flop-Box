@@ -65,6 +65,14 @@ body.paused #paused{display:block}
   background:rgba(14,15,18,.9);border:2px solid #000;border-radius:8px;padding:9px 12px;z-index:60;pointer-events:none;
   opacity:0;transition:opacity .2s;max-width:92vw}
 #toast.show{opacity:1}
+#drive{position:fixed;left:calc(var(--sbw) + (100% - var(--sbw))/2);bottom:calc(10px + env(safe-area-inset-bottom));transform:translateX(-50%);
+  display:none;gap:10px;z-index:16;align-items:flex-end}
+body.driving #drive{display:flex}
+body.driving #toast{bottom:calc(96px + env(safe-area-inset-bottom))}
+#drive .pbtn{width:calc(var(--btn)*1.5);height:calc(var(--btn)*1.5);touch-action:none;user-select:none;-webkit-user-select:none}
+#drive .pbtn.wide{width:auto;padding:0 14px}
+#drive .pbtn.x{width:var(--btn);height:var(--btn);background:#4a1f1c}
+#drive .pbtn.held{background:#3a404a;border-color:var(--hi);transform:translateY(1px)}
 #backdrop{position:fixed;inset:0;background:rgba(0,0,0,.45);z-index:19;display:none}
 /* Context menu */
 #ctx{position:fixed;z-index:40;width:236px;background:var(--panel);border:3px solid #0a0b0d;border-radius:10px;
@@ -155,6 +163,7 @@ input[type=range]::-moz-range-thumb{width:16px;height:20px;background:#e8e8e8;bo
   <div class="pbtn" id="btnFull" aria-label="Fullscreen"></div>
 </div>
 <div id="paused"></div>
+<div id="drive"><div class="pbtn" id="dvL" aria-label="Drive left"></div><div class="pbtn wide" id="dvB" aria-label="Brake"></div><div class="pbtn" id="dvR" aria-label="Drive right"></div><div class="pbtn x" id="dvX" aria-label="Stop driving"></div></div>
 <div id="toast"></div>
 <div id="ctx"></div>
 <div id="modal"><div class="panel" id="mpanel"></div></div>
@@ -249,6 +258,7 @@ cloud: '....###.... ..##...#... .#......##. #.........# #.........# .#########. 
 const ICONS = {};
 for (const k in ICON_SRC) ICONS[k] = ICON_SRC[k].split(' ');
 ICONS.redo = ICONS.undo.map(r=>r.split('').reverse().join(''));
+ICONS.left = ICONS.play.map(r=>r.split('').reverse().join(''));
 
 function textWidth(str){ let w=0; for (const ch of str) w += (ch===' ')?4:6; return Math.max(1,w-1); }
 function pxText(str, scale, color){
@@ -440,6 +450,8 @@ function pose0(){ return new Float32Array(NPART); }
 const POSE_STAND = pose0(); POSE_STAND[5]=0.12; POSE_STAND[11]=0.12; POSE_STAND[4]=-0.04; POSE_STAND[10]=0.04;
 const POSE_RELAX = pose0(); Object.assign(POSE_RELAX, {1:-0.06,3:-0.1,4:0.05,5:0.3,10:-0.05,11:0.22,7:0.07,8:-0.1,13:0.02,14:-0.05});
 const POSE_WINCE = pose0(); Object.assign(POSE_WINCE, {1:-0.35,2:-0.2,3:-0.25,4:1.3,5:2.2,6:0.3,10:1.5,11:2.3,12:0.3,7:0.25,8:-0.4,13:0.1,14:-0.3});
+const POSE_SIT   = pose0(); Object.assign(POSE_SIT,   {1:0.08,2:0,3:-0.05,4:1.05,5:0.55,6:0,10:0.95,11:0.7,12:0,7:1.5,8:-1.45,9:0.1,13:1.55,14:-1.5,15:0.1});
+const SIT_MUS = [0,0.8,0.6,0.6,0.4,0.4,0.4,0.18,0.18,0.3,0.4,0.4,0.4,0.18,0.18,0.3];
 const POSE_CURL  = pose0(); Object.assign(POSE_CURL,  {1:-0.6,2:-0.2,3:-0.3,4:0.9,5:2.1,6:0.3,10:1.1,11:2.2,12:0.3,7:1.7,8:-2.2,9:0.3,13:1.5,14:-2.1,15:0.3});
 
 let groupCounter = 0;
@@ -806,6 +818,16 @@ class Ragdoll {
         j.setMotorSpeed(sp); j.setMaxMotorTorque(tq); }
       return;
     }
+    if (this.seat){
+      this.behaviour='sit'; this.airT=0; this.lieT=0; this.riseT=-1;
+      const gun=[0,1].map(h=>{ const w=this.held[h]; return !!(w && !w.dead && w.def.gun && this.conn[HANDS[h]]); });
+      for (let i=1;i<NPART;i++){ const j=this.joints[i]; if (!j) continue;
+        if (!this.conn[i]){ j.setMotorSpeed(0); j.setMaxMotorTorque(2*s3); continue; }
+        let t=POSE_SIT[i]; if (gun[0] && (i===4||i===5)) t=i===4?1.5:0.05; if (gun[1] && (i===10||i===11)) t=i===10?1.5:0.05;
+        if (i===3) t+=Math.sin(this.t*0.9)*0.05;
+        const a=j.getJointAngle(); j.setMotorSpeed(clamp((f*t-a)*6,-6,6)); j.setMaxMotorTorque(P[i][10]*s3*SIT_MUS[i]*(0.5+0.5*Math.min(1,this.overallHealth()*1.5))+2*s3); }
+      return;
+    }
     // ---- alive
     const M=this.mass, G=SETTINGS.gravity;
     let anyTouch=false; for (let i=0;i<NPART;i++){ if (this.conn[i] && this.touching(i)){ anyTouch=true; break; } }
@@ -969,7 +991,7 @@ class Ragdoll {
     return 2;
   }
   flip(){
-    if (this.dead || this.life!=='alive') return;
+    if (this.dead || this.life!=='alive' || this.seat) return;
     const data=this.serialize(); const cx=data.parts[0].x;
     for (const p of data.parts){ p.x = 2*cx - p.x; p.a = -p.a; p.vx=-p.vx; p.w=-p.w; for (const w of p.wounds) w.x=-w.x; }
     data.facing = -this.facing;
@@ -1100,6 +1122,33 @@ Object.assign(PROPDEFS, {
                        { at:[-.26,-1.3], shapes:[['b',0,0,.24,.16,'#3b3f45'],['b',0,-.13,.06,.12,'#3b3f45']], dm:3 },
                        { at:[.26,-.9], shapes:[['b',0,0,.24,.16,'#3b3f45'],['b',0,-.13,.06,.12,'#3b3f45']], dm:3 } ] },
   weight:    { name:'500KG Weight', mat:'metal', dm:9.6, col:'#3a3d42', shapes:[['p',[[-.42,-.3],[.42,-.3],[.3,.22],[-.3,.22]]],['b',0,.31,.32,.06,'#26282c',.2],['b',-.13,.26,.06,.1,'#26282c',.2],['b',.13,.26,.06,.1,'#26282c',.2]], detail:drawWeight },
+});
+
+/* ---------- vehicles ---------- */
+const CAR_LOWER=[[-1.8,-.3],[1.75,-.3],[1.85,0],[1.7,.28],[-1.75,.3],[-1.85,.05]];
+const TRK_LOWER=[[-2.5,-.42],[2.4,-.42],[2.55,.02],[2.45,.42],[-2.5,.42]];
+const TRK_CAB=[[-2.45,.42],[1.95,.42],[1.35,1.58],[-2.45,1.58]];
+Object.assign(PROPDEFS, {
+  car:   { name:'Car', mat:'metal', dm:1.5, col:'#c23a2e', tick:tickVehicle, act:{ label:()=>'HORN', run:p=>Audio.horn(false) },
+           vehicle:{ seats:[[.2,.2],[-.85,.2]], wheels:[1,2], wr:.37, vmax:15, grip:0.85, armour:0.75, box:[-1.85,-.3,1.85,1.15] },
+           parts:[ { at:[0,0], shapes:[['p',CAR_LOWER],['b',-.35,1.11,1.55,.08,undefined,.4]],
+                     back:[['p',[[-1.45,.28],[.95,.28],[.42,1.1],[-1.15,1.1]],'#3a4049']],
+                     front:[['p',CAR_LOWER],['p',[[-1.2,1.06],[.47,1.06],[.42,1.15],[-1.15,1.15]]],['p',[[.84,.28],[.95,.28],[.44,1.1],[.34,1.1]]],
+                            ['p',[[-1.45,.28],[-1.28,.28],[-1.0,1.1],[-1.15,1.1]]],['b',-.36,.69,.1,.82]],
+                     frontDetail:drawCarBody },
+                   { at:[1.15,-.38], shapes:[['c',0,0,.37,'#1d1f22']], mat:'rubber', dm:4, layer:3, detail:tyreDetail(.37) },
+                   { at:[-1.2,-.38], shapes:[['c',0,0,.37,'#1d1f22']], mat:'rubber', dm:4, layer:3, detail:tyreDetail(.37) } ],
+           joints:[ { t:'wheel', a:0, b:1, at:[1.15,-.38], hz:4, damp:0.7 }, { t:'wheel', a:0, b:2, at:[-1.2,-.38], hz:4, damp:0.7 } ] },
+  truck: { name:'Armoured Truck', mat:'armour', dm:1.6, col:'#56603f', tick:tickVehicle, blastRes:0.35, act:{ label:()=>'HORN', run:p=>Audio.horn(true) },
+           vehicle:{ seats:[[.85,.42],[-.2,.42],[-1.4,.42]], wheels:[1,2,3], wr:.48, vmax:11, grip:0.95, armour:0.12, box:[-2.5,-.42,2.55,1.58] },
+           parts:[ { at:[0,0], shapes:[['p',TRK_LOWER],['p',TRK_CAB,'#262b31',.3]],
+                     front:[['p',TRK_LOWER],['p',[[-2.45,.42],[1.95,.42],[1.66,.97],[-2.45,.97]]],['p',[[-2.45,1.3],[1.49,1.3],[1.35,1.58],[-2.45,1.58]]],
+                            ['b',-2.1,1.135,.7,.35],['b',-.775,1.135,.45,.35],['b',.375,1.135,.35,.35],['p',[[1.25,.97],[1.66,.97],[1.49,1.3],[1.25,1.3]]]],
+                     frontDetail:drawTruckBody },
+                   { at:[1.6,-.45], shapes:[['c',0,0,.48,'#1d1f22']], mat:'rubber', dm:5, layer:3, detail:tyreDetail(.48) },
+                   { at:[-.75,-.45], shapes:[['c',0,0,.48,'#1d1f22']], mat:'rubber', dm:5, layer:3, detail:tyreDetail(.48) },
+                   { at:[-1.85,-.45], shapes:[['c',0,0,.48,'#1d1f22']], mat:'rubber', dm:5, layer:3, detail:tyreDetail(.48) } ],
+           joints:[ { t:'wheel', a:0, b:1, at:[1.6,-.45], hz:3.5, damp:0.7 }, { t:'wheel', a:0, b:2, at:[-.75,-.45], hz:3.5, damp:0.7 }, { t:'wheel', a:0, b:3, at:[-1.85,-.45], hz:3.5, damp:0.7 } ] },
 });
 const PEN_COST = { flesh:0.7, crack:0.6, robot:1.3, wood:0.5, metal:2.2, glass:0.15, plastic:0.25, stone:1.6, dirt:9, rubber:0.6, armour:8 };
 function ladderShapes(){ const s=[['b',-.22,0,.06,2.4],['b',.22,0,.06,2.4]]; for (let y=-1.05;y<=1.06;y+=.3) s.push(['b',0,+y.toFixed(2),.38,.05,'d']); return s; }
@@ -1406,6 +1455,31 @@ function drawSawBlade(k,c){ for (let i=0;i<12;i++){ ctx.save(); ctx.rotate(i*Mat
   R(0,0,.14,.14,'#3b3f45',k); R(0,0,.05,.05,'#c9ced3',k); R(.17,0,.05,.02,'#8a939c',k); R(-.17,0,.05,.02,'#8a939c',k); }
 function drawPulleyWheel(k,c){ R(0,0,.42,.05,'#3b3f45',k); R(0,0,.05,.42,'#3b3f45',k); R(0,0,.1,.1,'#c9ced3',k); }
 function drawWeight(k,c,p){ R(0,.19,.6,.03,shadeHex(c,1.35),k); R(-.32,-.27,.04,.04,shadeHex(c,0.7),k); drawMini('500KG', 0, -.04, .13, '#d8dde2', k, p); }
+
+function tyreDetail(r){ return (k,c)=>{ ctx.fillStyle='#8a9299'; ctx.beginPath(); ctx.arc(0,0,Math.max(1,r*.52*k),0,7); ctx.fill();
+  R(0,0,r*.9,r*.11,'#5b6168',k); R(0,0,r*.11,r*.9,'#5b6168',k); R(0,0,r*.2,r*.2,'#2b2d31',k);
+  for (let i=0;i<8;i++){ ctx.save(); ctx.rotate(i*Math.PI/4); ctx.fillStyle='#2b2d31'; ctx.fillRect(-Math.max(1,r*.06*k)/2, Math.round(-r*k), Math.max(1,r*.06*k), Math.max(1,r*.12*k)); ctx.restore(); } }; }
+function drawCarBody(k,c,p){
+  const d=shadeHex(c,0.62), l=shadeHex(c,1.3);
+  R(-.05,.26,3.3,.025,l,k); R(0,-.26,3.5,.05,d,k);
+  R(.9,0,.02,.52,d,k); R(-.36,0,.02,.52,d,k); R(-1.42,.02,.02,.5,d,k);
+  R(.62,.16,.16,.035,'#d8dde2',k); R(-.62,.16,.16,.035,'#d8dde2',k);
+  R(1.78,.13,.09,.1,(p && p.lit!==false)?'#fff3b0':'#c9c08a',k); R(-1.83,.13,.06,.12,'#d23a2e',k);
+  R(1.8,-.2,.14,.09,'#2b2d31',k); R(-1.82,-.2,.12,.09,'#2b2d31',k);
+  DIAG(.42,.72,.42,.025,1.05,'rgba(255,255,255,.22)',k); DIAG(-.75,.72,.36,.025,1.05,'rgba(255,255,255,.16)',k);
+  R(-.36,-.33,3.2,.04,'#1b1c20',k);
+}
+function drawTruckBody(k,c,p){
+  const d=shadeHex(c,0.62), l=shadeHex(c,1.25);
+  R(-.395,.97,4.11,.03,d,k); R(-.48,1.3,3.94,.03,d,k); R(0,-.38,4.9,.06,d,k);
+  for (let x=-2.35;x<2.3;x+=.3){ R(x,.31,.035,.035,l,k); R(x,-.3,.035,.035,l,k); }
+  for (const x of [-1.55,-.35,.85]) R(x,.66,.02,.5,d,k);
+  R(.95,.7,.16,.04,'#cfd5dc',k); R(-.2,.7,.16,.04,'#cfd5dc',k);
+  R(2.45,.2,.1,.12,'#fff3b0',k); R(2.5,-.18,.1,.2,'#26282c',k); R(-2.48,.22,.06,.14,'#d23a2e',k);
+  hazard(-2.42,-.2,.1,.3,k); R(-.6,1.63,.9,.1,d,k); R(-.6,1.7,.5,.05,'#3b3f45',k);
+  DIAG(.85,1.13,.3,.025,1.0,'rgba(255,255,255,.18)',k);
+  drawMini('B-01', -1.0, .22, .11, shadeHex(c,1.45), k, p);
+}
 function drawConveyor(k,c,p){
   const L=(p && p.len)||3; R(0,.1,L,.05,'#1b1c20',k); R(0,-.1,L,.04,'#26282c',k);
   const off=((((p && p.mt)||0)%0.3)+0.3)%0.3;
@@ -1468,6 +1542,90 @@ function tickSaw(p, dt){
       if (m==='metal' || m==='armour' || m==='stone') burst('spark', pt.x, pt.y, 2, 2.5); else if (m==='wood') burst('splinter', pt.x, pt.y, 1, 2); }
   }
 }
+
+/* ---------- vehicles: driving & seats ---------- */
+const drive = { veh:null, l:false, r:false, b:false };
+function isVehicle(e){ return e && !e.dead && e.kind==='prop' && !!e.def.vehicle; }
+function seatLinks(veh){ return links.filter(l=>l.seat!==undefined && l.b.ent===veh); }
+function occupant(veh, si){ const l=links.find(l=>l.seat===si && l.b.ent===veh); return l ? l.a.ent : null; }
+function seatPt(veh, si){ const st=veh.def.vehicle.seats[si]; return partPt(veh, 0, st[0], st[1]); }
+function freeSeat(veh, x, y){ let best=-1, bd=1e9; veh.def.vehicle.seats.forEach((st,i)=>{ if (occupant(veh,i)) return; const q=seatPt(veh,i); const d=(q[0]-x)**2+(q[1]-y)**2; if (d<bd){ bd=d; best=i; } }); return best; }
+function vehicleAt(x, y, pad){
+  for (let i=entities.length-1;i>=0;i--){ const v=entities[i]; if (!isVehicle(v)) continue;
+    const lp=v.bodies[0].getLocalPoint(Vec2(x,y)), s=v.scale, b=v.def.vehicle.box, lx=lp.x*v.fx/s, ly=lp.y/s, pd=(pad||0)/s;
+    if (lx>b[0]-pd && lx<b[2]+pd && ly>b[1]-pd && ly<b[3]+pd) return v; }
+  return null;
+}
+function mirrorRagdoll(r){
+  const data=r.serialize(); const cx=data.parts[0].x;
+  for (const q of data.parts){ q.x=2*cx-q.x; q.a=-q.a; q.vx=-q.vx; q.w=-q.w; for (const w of q.wounds) w.x=-w.x; }
+  data.facing=-r.facing; return replaceEntity(r, data, l=>[-l[0], l[1]]);
+}
+function seatRagdoll(r, veh, si){
+  if (!r || r.dead || r.seat || !isVehicle(veh) || si<0 || occupant(veh, si)) return null;
+  if (drag.ent===r) endDrag();
+  r.releaseGrips();
+  if (r.facing!==veh.fx){ r=mirrorRagdoll(r); if (!r) return null; }
+  // lay the body out in a sitting pose, pelvis on the seat
+  const sp=seatPt(veh, si), ch=veh.bodies[0], va=ch.getAngle(), s=r.scale, f=r.facing;
+  const pos=new Array(NPART), wa=new Array(NPART);
+  for (let i=0;i<NPART;i++){ const q=P[i], par=q[5];
+    if (par<0){ wa[i]=0; pos[i]=[0,0]; continue; }
+    wa[i]=wa[par]+POSE_SIT[i];
+    const pp=pos[par], ca=Math.cos(wa[par]), sa=Math.sin(wa[par]);
+    const lx=q[6]-P[par][3], ly=q[7]-P[par][4], ax=pp[0]+lx*ca-ly*sa, ay=pp[1]+lx*sa+ly*ca;
+    const cb=Math.cos(wa[i]), sb=Math.sin(wa[i]), mx=q[3]-q[6], my=q[4]-q[7];
+    pos[i]=[ax+mx*cb-my*sb, ay+mx*sb+my*cb]; }
+  const c=Math.cos(va), sn=Math.sin(va);
+  for (let i=0;i<NPART;i++){ if (i>0 && !r.conn[i]) continue; const b=r.bodies[i]; if (!b) continue;
+    const x=pos[i][0]*s*f, y=pos[i][1]*s; const wx=sp[0]+x*c-y*sn, wy=sp[1]+x*sn+y*c;
+    b.setTransform(Vec2(wx,wy), va+wa[i]*f); const v=ch.getLinearVelocityFromWorldPoint(Vec2(wx,wy)); b.setLinearVelocity(v); b.setAngularVelocity(ch.getAngularVelocity()); b.setAwake(true); }
+  makeLink({ type:'weld', seat:si, a:{ent:r, idx:0, x:0, y:0}, b:{ent:veh, idx:0, x:0, y:0} });
+  Audio.click();
+  return r;
+}
+function unseat(r, popOut){
+  if (!r || !r.seat) return; const veh=r.seat.veh, l=r.seat.link;
+  let top=-1e9; if (popOut && isVehicle(veh)) for (let f=veh.bodies[0].getFixtureList(); f; f=f.getNext()){ const bb=f.getAABB(0); top=Math.max(top, bb.upperBound.y); }
+  removeLink(l);
+  if (popOut && isVehicle(veh)){ const pel=r.bodies[0].getPosition(), v=veh.bodies[0].getLinearVelocity();
+    moveEntityBy(r, 0, top+0.62*r.scale-pel.y); for (const b of r.bodies) if (b) b.setLinearVelocity(Vec2(v.x, v.y+2.5)); r.stunT=Math.max(r.stunT,0.3); }
+}
+function ejectAll(veh){ for (const l of seatLinks(veh)) unseat(l.a.ent, true); }
+/* run fn (a flip or resize that rebuilds the vehicle), keeping passengers in their seats */
+function withPassengers(veh, fn){
+  if (!isVehicle(veh)) return fn();
+  const occ=seatLinks(veh).map(l=>[l.a.ent, l.seat]); for (const l of seatLinks(veh)) removeLink(l);
+  const ne=fn(); for (const [r, si] of occ) if (!r.dead) seatRagdoll(r, ne && !ne.dead ? ne : veh, si);
+  return ne;
+}
+function startDriving(v){
+  if (!isVehicle(v)) return; drive.veh=v; drive.l=drive.r=drive.b=false; document.body.classList.add('driving');
+  toast(window.matchMedia('(pointer:coarse)').matches ? 'DRIVING: USE THE PEDALS' : 'DRIVING: ARROW KEYS, DOWN TO BRAKE');
+  refreshCtxIfFor(v);
+}
+function stopDriving(){ const v=drive.veh; drive.veh=null; drive.l=drive.r=drive.b=false; document.body.classList.remove('driving'); if (v) refreshCtxIfFor(v); }
+function tickVehicle(p, dt){
+  const V=p.def.vehicle, ch=p.bodies[0], s=p.scale, G=SETTINGS.gravity;
+  const me = drive.veh===p; const dir = me ? (drive.r?1:0)-(drive.l?1:0) : 0, brake = me && drive.b;
+  const r=V.wr*s, n=V.wheels.length, tq=p.mass*G*V.grip*r/n, w=V.vmax/r;
+  let grounded=false;
+  for (let k=0;k<p.ij.length;k++){ const j=p.ij[k]; if (!j) continue; const wb=p.bodies[V.wheels[k]];
+    if (brake){ j.setMotorSpeed(0); j.setMaxMotorTorque(tq*1.6); }
+    else if (dir){ j.setMotorSpeed(-dir*w); j.setMaxMotorTorque(tq); }
+    else { j.setMotorSpeed(0); j.setMaxMotorTorque(tq*0.05); }
+    for (let ce=wb.getContactList(); ce; ce=ce.next) if (ce.contact.isTouching()){ grounded=true; break; } }
+  if (me && (dir || brake)){ for (const b of p.bodies) b.setAwake(true); }
+  if (me && dir && !grounded && !p.frozen[0]) ch.applyTorque(-dir*ch.getInertia()*7, true);
+  p.lit = true;
+  // seats: drop a person onto the vehicle to put them in; big crashes throw them out
+  if ((p.seatT=(p.seatT||0)-dt)<=0){ p.seatT=0.1;
+    for (const e of entities){ if (e.kind!=='ragdoll' || e.dead || e.seat || drag.ent!==e) continue;
+      const pc=e.bodies[0].getPosition(); if (vehicleAt(pc.x, pc.y, 0.35)!==p) continue;
+      const si=freeSeat(p, pc.x, pc.y); if (si>=0){ queueAction(()=>{ if (!e.dead && !p.dead) seatRagdoll(e, p, si); }); break; } } }
+  for (const l of seatLinks(p)){ const rg=l.a.ent; if (!l.joint) continue; let fr=0; try{ fr=l.joint.getReactionForce(1/STEP).length(); }catch(e){}
+    if (fr>rg.mass*G*34){ queueAction(()=>{ if (rg.seat){ unseat(rg, false); Audio.hit('metal', 0.6); } }); } }
+}
 function buildPulley(p){
   if (p.pj){ try{ world.destroyJoint(p.pj); }catch(e){} p.pj=null; }
   const gA=partPt(p,0,-.26,0), gB=partPt(p,0,.26,0), aA=partPt(p,1,0,.08), aB=partPt(p,2,0,.08);
@@ -1501,16 +1659,28 @@ function makeLink(d){
   bA.setAwake(true); bB.setAwake(true);
   const l={ type:d.type, a:{ent:d.a.ent, idx:d.a.idx, x:d.a.x, y:d.a.y}, b, len:d.len, joint:j, hold:d.hold, stick:!!d.stick };
   links.push(l);
+  if (d.seat!==undefined && d.a.ent && d.a.ent.kind==='ragdoll' && isVehicle(b.ent)){
+    const r=d.a.ent, v=b.ent; l.seat=d.seat; r.seat={ veh:v, si:d.seat, link:l };
+    if (r.seatOrd0===undefined) r.seatOrd0=r.order; r.order=v.order+0.3; setGroup(r, v.group);
+    seatMass(r, true);
+    for (let h=0;h<2;h++){ const w=r.held[h]; if (w && !w.dead){ setGroup(w, v.group); w.order=r.order+(h?0.05:-0.05); } }
+  }
   if (d.hold!==undefined || d.stick){
     const pr=l.a.ent, rg=l.b.ent;
-    if (pr && rg && rg.kind==='ragdoll'){ setGroup(pr, rg.group);
-      if (d.hold!==undefined){ rg.held[d.hold]=pr; pr.holder={ r:rg, h:d.hold }; pr.order = rg.order + (d.hold===1?0.5:-0.5); } }
+    if (pr && rg && rg.kind==='ragdoll'){ setGroup(pr, rg.seat ? rg.seat.veh.group : rg.group);
+      if (d.hold!==undefined){ rg.held[d.hold]=pr; pr.holder={ r:rg, h:d.hold }; pr.order = rg.order + (d.hold===1?0.5:-0.5)*(rg.seat?0.1:1); } }
   }
   return l;
 }
+/* a seated person's pelvis is made heavy: the seat weld then holds steady instead of jittering */
+function seatMass(r, on){ const b=r.bodies[0], f=b && b.getFixtureList(); if (!f) return; f.setDensity(100*P[0][11]*(on?10:1)); b.resetMassData(); }
 function setGroup(e, g){ for (const b of e.bodies) for (let f=b.getFixtureList(); f; f=f.getNext()) f.setFilterGroupIndex(g); }
 function removeLink(l){
   const i=links.indexOf(l); if (i<0) return; links.splice(i,1); try{ world.destroyJoint(l.joint); }catch(e){}
+  if (l.seat!==undefined){ const r=l.a.ent; if (r && r.seat && r.seat.link===l){ r.seat=null;
+    if (!r.dead){ setGroup(r, r.group); seatMass(r, false); if (r.seatOrd0!==undefined) r.order=r.seatOrd0;
+      for (let h=0;h<2;h++){ const w=r.held[h]; if (w && !w.dead){ setGroup(w, r.group); w.order=r.order+(h?0.5:-0.5); } } }
+    r.seatOrd0=undefined; refreshCtxIfFor(r); } }
   if (l.hold!==undefined || l.stick){
     const pr=l.a.ent, rg=l.b.ent;
     if (pr && !pr.dead){ setGroup(pr, 0); if (l.hold!==undefined){ pr.holder=null; pr.noEquipT=1.2; } }
@@ -1555,7 +1725,9 @@ function spawnProp(type, x, y, extra){
 function spawnLooseGear(kind, x, y, hp){ return spawnProp(kind, x, y, { hp }); }
 function spawnItem(id, x, y){
   const [cat, t] = id.split(':');
-  if (cat==='r'){ const r=spawnRagdoll(t, x, y); selected={ent:r, idx:1}; return r; }
+  if (cat==='r'){ let r=spawnRagdoll(t, x, y); const v=vehicleAt(x, y, 0.1); if (v){ const si=freeSeat(v, x, y); if (si>=0){ const nr=seatRagdoll(r, v, si); if (nr) r=nr; } else toast('NO FREE SEATS'); }
+    selected={ent:r, idx:1}; return r; }
+  if (cat==='v'){ const v=spawnProp(t, x, y); startDriving(v); return v; }
   if (cat==='a'){
     const hit=pick(x, y, 20, e=>e.kind==='ragdoll');
     if (hit){ if (hit.ent.wear(t)) toast(hit.ent.name.toUpperCase()+' PUT ON '+PROPDEFS[t].name.toUpperCase()); return hit.ent; }
@@ -1641,17 +1813,19 @@ function replaceEntity(old, data, xform){
   r.order=keep.order; if (r.kind==='ragdoll'){ r.t=keep.t||0; r.flipCd=keep.flipCd||0; r.target=keep.target||null; }
   const k = data.scale/(old.scale||1);
   for (const l of kept){
-    const d={ type:l.type, len:l.len, hold:l.hold, stick:l.stick, a:Object.assign({},l.a), b:Object.assign({},l.b) };
+    const d={ type:l.type, len:l.len, hold:l.hold, stick:l.stick, seat:l.seat, a:Object.assign({},l.a), b:Object.assign({},l.b) };
     for (const side of ['a','b']){ if (d[side].ent===old){ d[side].ent=r; if (xform){ const v=xform([d[side].x,d[side].y]); d[side].x=v[0]; d[side].y=v[1]; } } }
     if (d.type==='rope' && Math.abs(k-1)>1e-6) d.len*=k;
     makeLink(d);
   }
   if (wasSel) selected={ent:r, idx:selIdx};
   if (ctxFor) ctxState.ent=r;
+  if (drive.veh===old) drive.veh=r;
   return r;
 }
 function deleteEntity(e){
   const i=entities.indexOf(e); if (i<0) return;
+  if (drive.veh===e) stopDriving();
   removeLinksOf(e); cleanupRefs(e);
   e.destroy(); entities.splice(i,1);
   if (selected && selected.ent===e) selected=null;
@@ -1687,7 +1861,7 @@ function setKinematic(e, on){
     b.setLinearVelocity(Vec2(0,0)); b.setAngularVelocity(0); });
 }
 function clearScene(){
-  endDrag(); closeCtx(); pend=null; selected=null;
+  stopDriving(); endDrag(); closeCtx(); pend=null; selected=null;
   for (const l of links.slice()) removeLink(l);
   for (const e of entities.slice()){ e.destroy(); }
   entities.length=0;
@@ -1701,7 +1875,7 @@ function serializeScene(){
   const list = entities.filter(e=>!e.dead).sort((a,b)=>a.order-b.order);
   const ix = new Map(list.map((e,i)=>[e,i]));
   return { v:2, theme:SETTINGS.theme, entities:list.map(e=>e.serialize()),
-    links: links.filter(l=>ix.has(l.a.ent) && (!l.b.ent || ix.has(l.b.ent))).map(l=>({ type:l.type, len:l.len, hold:l.hold, stick:l.stick||undefined,
+    links: links.filter(l=>ix.has(l.a.ent) && (!l.b.ent || ix.has(l.b.ent))).map(l=>({ type:l.type, len:l.len, hold:l.hold, stick:l.stick||undefined, seat:l.seat,
       a:{ e:ix.get(l.a.ent), i:l.a.idx, x:l.a.x, y:l.a.y }, b: l.b.ent ? { e:ix.get(l.b.ent), i:l.b.idx, x:l.b.x, y:l.b.y } : { e:-1, x:l.b.x, y:l.b.y } })) };
 }
 function restoreScene(s){
@@ -1711,7 +1885,7 @@ function restoreScene(s){
   for (const d of (s.entities||[])){ try { made.push(createFromData(d)); } catch(err){ made.push(null); } }
   for (const l of (s.links||[])){
     const a=made[l.a.e]; const b = l.b.e>=0 ? made[l.b.e] : null; if (!a || (l.b.e>=0 && !b)) continue;
-    makeLink({ type:l.type, len:l.len, hold:l.hold===null?undefined:l.hold, stick:l.stick, a:{ent:a, idx:l.a.i, x:l.a.x, y:l.a.y}, b:{ ent:b, idx:l.b.i||0, x:l.b.x, y:l.b.y } });
+    makeLink({ type:l.type, len:l.len, hold:l.hold===null?undefined:l.hold, stick:l.stick, seat:(l.seat===null?undefined:l.seat), a:{ent:a, idx:l.a.i, x:l.a.x, y:l.a.y}, b:{ ent:b, idx:l.b.i||0, x:l.b.x, y:l.b.y } });
   }
 }
 const History = {
@@ -1889,8 +2063,9 @@ function explode(x, y, power, opts){
         if (e.dead) break;
         const b=e.bodies[i], c=b.getWorldCenter(); const dx=c.x-x, dy=c.y-y, d=Math.hypot(dx,dy); if (d>R) continue;
         const f=1-d/R, nx=d>1e-3?dx/d:0, ny=d>1e-3?dy/d:1;
-        if (!e.frozen[i]){ const dv=power*f*11, m=b.getMass(); b.applyLinearImpulse(Vec2(nx*dv*m, (ny+up)*dv*m), c, true); }
-        const dmg=150*power*f*f; if (dmg>2) e.hurt(i, dmg*(i===3?1.2:1), {});
+        const arm = e.seat ? e.seat.veh.def.vehicle.armour : 1;
+        if (!e.frozen[i]){ const dv=power*f*11*arm, m=b.getMass(); b.applyLinearImpulse(Vec2(nx*dv*m, (ny+up)*dv*m), c, true); }
+        const dmg=150*power*f*f*arm; if (dmg>2) e.hurt(i, dmg*(i===3?1.2:1), {});
         if (f>0.55 && Math.random()<0.5) e.ignite(9);
       }
     } else {
@@ -2500,9 +2675,10 @@ const ITEMS = {
           ['p:beam','Steel Beam'],['p:plank','Plank'],['p:cone','Traffic Cone'],['p:bricks','Bricks'],['p:glass','Glass Pane'],['p:lamp','Hanging Lamp']],
   machines: [['k:battery','Battery'],['k:lever','Lever'],['k:button','Button'],['k:shockplate','Shock Plate'],['k:motor','Motor'],['k:piston','Piston'],
           ['k:spring','Spring'],['k:conveyor','Conveyor'],['k:saw','Saw Arm'],['k:pulley','Pulley'],['k:weight','500KG Weight']],
+  vehicles: [['v:car','Car'],['v:truck','Armoured Truck']],
 };
 const CATS = [['entities','ENTITIES','person'],['accessories','ACCESSORIES','hat'],['melee','MELEE','sword'],['firearms','FIREARMS','gun'],
-  ['explosives','EXPLOSIVES','bomb'],['syringes','SYRINGES','syringe'],['props','PROPS','cube'],['machines','MACHINES','batt'],['saved','SAVED','disk']];
+  ['explosives','EXPLOSIVES','bomb'],['syringes','SYRINGES','syringe'],['props','PROPS','cube'],['machines','MACHINES','batt'],['vehicles','VEHICLES','car'],['saved','SAVED','disk']];
 function itemName(id){ for (const k in ITEMS) for (const it of ITEMS[k]) if (it[0]===id) return it[1]; return id; }
 function toast(msg, ms){
   const t=$('toast'); setPx(t, msg, window.innerWidth<560?1.5:2); t.classList.add('show'); clearTimeout(toast._t); toast._t=setTimeout(()=>t.classList.remove('show'), ms||1800);
@@ -2685,7 +2861,7 @@ function openCtx(ent, idx, cx, cy){
 function closeCtx(){ $('ctx').classList.remove('show'); ctxState.ent=null; ctxState.sig=''; }
 function refreshCtxIfFor(e){ if (ctxState.ent===e) ctxState.sig=''; }
 function ctxSig(e){ return [e.life, e.frozen[ctxState.idx], e.relaxed, e.scale.toFixed(2), e.id, e.on, e.hat, e.glasses, e.helmet>0, e.vest>0, linksOf(e).length,
-  e.fireT>0, e.icedT>0, e.firing, e.fuse>=0, e.used, e.held&&!!e.held[0], e.held&&!!e.held[1], !!e.holder, e.powered, e.wired, e.lit, e.pressed, e.rev].join('|'); }
+  e.fireT>0, e.icedT>0, e.firing, e.fuse>=0, e.used, e.held&&!!e.held[0], e.held&&!!e.held[1], !!e.holder, e.powered, e.wired, e.lit, e.pressed, e.rev, !!e.seat, drive.veh===e].join('|'); }
 function renderCtx(){
   const e=ctxState.ent; if (!e) return; const m=$('ctx'); m.textContent='';
   ctxState.sig=ctxSig(e);
@@ -2718,12 +2894,15 @@ function renderCtx(){
     if (e.helmet>0 || e.vest>0) ctxState.els.armour = mk('ARMOUR','#8a9a5a');
     updateCtxBars();
   }
-  const item=(label, fn, cls)=>{ const it=document.createElement('div'); it.className='item'+(cls?' '+cls:''); setPx(it,label,2); it.addEventListener('click', ev=>{ ev.stopPropagation(); Audio.init(); fn(); }); m.appendChild(it); return it; };
+  const item=(label, fn, cls)=>{ const it=document.createElement('div'); it.className='item'+(cls?' '+cls:''); setPx(it,label,2); it.setAttribute('role','button'); it.setAttribute('aria-label', label); it.addEventListener('click', ev=>{ ev.stopPropagation(); Audio.init(); fn(); }); m.appendChild(it); return it; };
   if (e.kind==='prop'){ const al=e.activateLabel(); if (al) item(al, ()=>{ if (e.def.boom) History.push(); e.activate(); }); }
   if (isR){ const w=e.heldWeapon(); if (w){ const al=w.activateLabel(); if (al) item(al, ()=>w.activate()); item('DROP WEAPON', ()=>{ History.push(); e.dropHeld(); }); } }
   const fz = e.frozen[ctxState.idx];
   const multi = isR || e.bodies.length>1;
   if (!isR && e.def.reversible) item('REVERSE', ()=>{ History.push(); e.rev=!e.rev; });
+  if (!isR && e.def.vehicle){ if (drive.veh===e) item('STOP DRIVING', ()=>{ stopDriving(); closeCtx(); }, 'on'); else item('DRIVE', ()=>{ startDriving(e); closeCtx(); });
+    if (seatLinks(e).length) item('EJECT PASSENGERS', ()=>{ History.push(); ejectAll(e); renderCtx(); }); }
+  if (isR && e.seat) item('GET OUT', ()=>{ History.push(); unseat(e, true); renderCtx(); });
   if (!isR && e.def.partsFn){
     const lr=document.createElement('div'); lr.className='row'; const ll=document.createElement('div'); setPx(ll,'LENGTH',2); lr.appendChild(ll);
     const lg=document.createElement('input'); lg.type='range'; lg.min='1'; lg.max='10'; lg.step='0.5'; lg.value=String(e.len); lr.appendChild(lg);
@@ -2739,7 +2918,7 @@ function renderCtx(){
   const rng=document.createElement('input'); rng.type='range'; rng.min='0.5'; rng.max='2'; rng.step='0.05'; rng.value=String(e.scale); rr.appendChild(rng);
   const rv=document.createElement('div'); rv.style.width='48px'; rv.style.flex='none'; setPx(rv, e.scale.toFixed(2)+'X', 1.5); rr.appendChild(rv);
   rng.addEventListener('input', ()=>setPx(rv, (+rng.value).toFixed(2)+'X', 1.5));
-  rng.addEventListener('change', ()=>{ History.push(); const ne=resizeEntity(ctxState.ent, +rng.value); if (ne) ctxState.ent=ne; renderCtx(); });
+  rng.addEventListener('change', ()=>{ History.push(); const t=ctxState.ent; const ne=withPassengers(t, ()=>resizeEntity(t, +rng.value)); if (ne) ctxState.ent=ne; renderCtx(); });
   m.appendChild(rr);
   const cl=document.createElement('div'); cl.style.padding='6px 4px 0'; setPx(cl,'COLOUR',2); m.appendChild(cl);
   const sw=document.createElement('div'); sw.className='sw';
@@ -2748,7 +2927,7 @@ function renderCtx(){
   m.appendChild(sw);
   if (e.fireT>0) item('EXTINGUISH', ()=>{ e.extinguish(); });
   else item('SET ON FIRE', ()=>{ if (!e.ignite()) toast(e.kind==='ragdoll' ? (e.icedT>0?'TOO FROZEN TO BURN':'ROBOTS DON\'T BURN') : 'THAT WON\'T BURN'); });
-  if (!isR && !e.holder) item('FLIP', ()=>{ History.push(); const ne=flipProp(e); if (ne){ ctxState.ent=ne; renderCtx(); } });
+  if (!isR && !e.holder) item('FLIP', ()=>{ History.push(); const ne=withPassengers(e, ()=>flipProp(e)); if (ne){ ctxState.ent=ne; renderCtx(); } });
   item('DUPLICATE', ()=>{ History.push(); duplicateEntity(e); closeCtx(); });
   if (isR && e.hasGear()) item('TAKE OFF GEAR', ()=>{ History.push(); e.takeOffGear(); renderCtx(); });
   if (linksOf(e).length) item('DETACH LINKS', ()=>{ History.push(); removeLinksOf(e); renderCtx(); });
@@ -2947,6 +3126,8 @@ window.addEventListener('keydown', e=>{
   if ($('modal').classList.contains('show')){ if (e.key==='Escape') closeModal(); return; }
   if (e.target && (e.target.tagName==='INPUT' || e.target.tagName==='TEXTAREA')) { if (e.key!=='Escape') return; }
   const k=e.key.toLowerCase();
+  if (drive.veh && (k==='arrowleft' || k==='arrowright' || k==='arrowdown' || k==='arrowup')){ e.preventDefault(); if (k==='arrowleft') drive.l=true; else if (k==='arrowright') drive.r=true; else if (k==='arrowdown') drive.b=true; return; }
+  if (drive.veh && k==='h' && !e.repeat){ drive.veh.activate(); return; }
   if (e.code==='Space'){ e.preventDefault(); setRunning(!running); return; }
   if (k==='escape'){ setPlacing(null); closeCtx(); pend=null; document.body.classList.remove('drawer'); return; }
   if ((e.ctrlKey||e.metaKey) && k==='z'){ e.preventDefault(); if (e.shiftKey) History.doRedo(); else History.doUndo(); return; }
@@ -2960,8 +3141,19 @@ window.addEventListener('keydown', e=>{
   const map={'1':'drag','2':'move','3':'rotate','4':'weld','5':'hinge','6':'rope','7':'wire','8':'delete'};
   if (map[k]) setTool(map[k]);
 });
+window.addEventListener('keyup', e=>{ const k=e.key.toLowerCase(); if (k==='arrowleft') drive.l=false; else if (k==='arrowright') drive.r=false; else if (k==='arrowdown') drive.b=false; });
+window.addEventListener('blur', ()=>{ drive.l=drive.r=drive.b=false; });
 window.addEventListener('resize', resize);
 document.addEventListener('fullscreenchange', ()=>setTimeout(resize,50));
+
+function pedal(id, key){
+  const el=$(id); const set=v=>{ drive[key]=v; el.classList.toggle('held', v); };
+  el.addEventListener('pointerdown', e=>{ e.preventDefault(); Audio.init(); try{ el.setPointerCapture(e.pointerId); }catch(_){} set(true); });
+  for (const ev of ['pointerup','pointercancel','lostpointercapture']) el.addEventListener(ev, ()=>set(false));
+  el.addEventListener('contextmenu', e=>e.preventDefault());
+}
+setIcon($('dvL'), 'left', 2); setIcon($('dvR'), 'play', 2); setPx($('dvB'), 'BRAKE', 2); setIcon($('dvX'), 'close', 1.5);
+pedal('dvL','l'); pedal('dvR','r'); pedal('dvB','b'); $('dvX').addEventListener('click', ()=>stopDriving());
 
 /* ---------------------------------------------------------------
    Main loop
@@ -2993,6 +3185,8 @@ function tick(now){
   for (let i=entities.length-1;i>=0;i--){ const e=entities[i]; const b=e.bodies[e.kind==='ragdoll'?1:0]; if (b && b.getPosition().y < -30) deleteEntity(e); }
   for (const arr of [tracers, muzzles, flashes, arcs]){ for (const t of arr) t.t-=dtR; for (let i=arr.length-1;i>=0;i--) if (arr[i].t<=0) arr.splice(i,1); }
   shake=Math.max(0, shake-dtR*2.2);
+  if (drive.veh){ if (drive.veh.dead) stopDriving(); else if (!drag.pan && !drag.pinch){ const c=drive.veh.bodies[0].getWorldCenter(), v=drive.veh.bodies[0].getLinearVelocity(), kf=Math.min(1, dtR*3.5);
+    cam.x += (c.x + clamp(v.x*0.35,-4,4) - cam.x)*kf; cam.y += (Math.max(c.y+0.8, 3) - cam.y)*kf; } }
   render();
   ctxBarT+=dtR;
   if (ctxState.ent){ if (ctxState.ent.dead) closeCtx(); else { if (ctxSig(ctxState.ent)!==ctxState.sig){ const m=$('ctx'); const l=m.style.left,t=m.style.top; renderCtx(); m.style.left=l; m.style.top=t; } if (ctxBarT>0.1){ updateCtxBars(); ctxBarT=0; } } }
@@ -3062,7 +3256,7 @@ spawnProp('crate', -3.2, 0.41);
 selected=null;
 $('loading').style.display='none';
 toast(isMobile() ? 'LONG-PRESS ANYTHING FOR OPTIONS' : 'RIGHT-CLICK ANYTHING FOR OPTIONS', 2600);
-window.__bonebox = { world, entities, links, spawnRagdoll, spawnItem, setRunning, setTool, cam, History, serializeScene, restoreScene, setTheme, SETTINGS, makeLink, explode, equip, deleteEntity, clearScene, get fps(){ return fps; } };
+window.__bonebox = { world, entities, links, drive, seatRagdoll, unseat, startDriving, stopDriving, spawnRagdoll, spawnItem, setRunning, setTool, cam, History, serializeScene, restoreScene, setTheme, SETTINGS, makeLink, explode, equip, deleteEntity, clearScene, get fps(){ return fps; } };
 requestAnimationFrame(tick);
 })();
 </script>
