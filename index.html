@@ -31,7 +31,7 @@ canvas{image-rendering:pixelated;image-rendering:crisp-edges}
 #sidebar{position:fixed;left:0;top:0;bottom:0;width:var(--sbw);background:var(--panel);border-right:3px solid #0b0c0e;
   display:flex;flex-direction:column;z-index:20;transition:transform .2s ease}
 #tabs{display:flex;flex-wrap:wrap;gap:6px;padding:8px;border-bottom:3px solid #0b0c0e;background:#121417;flex:none}
-#tabs .pbtn{width:46px;height:46px}
+#tabs .pbtn{width:40px;height:40px}
 #cats{flex:1;overflow-y:auto;padding:6px 8px 30px;-webkit-overflow-scrolling:touch}
 #cats::-webkit-scrollbar{width:8px}#cats::-webkit-scrollbar-thumb{background:#33373f;border-radius:4px}
 .cat{margin-top:4px}
@@ -125,6 +125,8 @@ input[type=range]::-moz-range-thumb{width:16px;height:20px;background:#e8e8e8;bo
   #edit{position:fixed;left:8px;top:calc(var(--btn) + 18px);margin:0}
   #paused{left:8px;top:calc(var(--btn)*2 + 30px)}
   #toast{left:50%;bottom:calc(64px + env(safe-area-inset-bottom))}
+  #drive{left:8px;transform:none;gap:8px}
+  body.driving #camctl{display:none}
   .grid{gap:6px}
 }
 @media (max-height:500px){ :root{--btn:38px;--gap:5px} }
@@ -175,11 +177,13 @@ input[type=range]::-moz-range-thumb{width:16px;height:20px;background:#e8e8e8;bo
 "use strict";
 (function(){
 /* =====================================================================
-   BONEBOX — Phase 3
+   BONEBOX — Phase 4
    Phase 1: physics core, ragdolls, living system, drag/freeze, context menu, pause/play
    Phase 2: UI shell, tools, props & accessories, materials, map themes,
             undo/redo, save/load scenes, settings
    Phase 3: melee & firearms, holding weapons, explosives, syringes, fire
+   Phase 4: machines & electricity (wire tool), vehicles with passengers,
+            lightning / tornado / earthquake, polish
    ===================================================================== */
 
 const DPR = Math.min(3, window.devicePixelRatio || 1);
@@ -1423,6 +1427,7 @@ function drawSyringe(k,c,p){ const def=(p && p.def) || PROPDEFS.syr_heal; const 
   const lw = used ? .02 : .2; R(.08-lw/2,0,lw,.045,def.liquid,k); R(.1-.21+(used?.2:0),0,.02,.06,'#5b636b',k);
   for (let x=-.1;x<.1;x+=.05) R(x,.03,.006,.012,'#8a939c',k); R(-.05,.014,.2,.008,'rgba(255,255,255,.5)',k); }
 function drawMini(str, cx, cy, h, col, k, p){
+  if (h*k<4.5) return; // too small to read: skip rather than draw oversized
   const g=Math.max(1, Math.round(h*k/7)); const w=textWidth(str)*g; const x0=Math.round(cx*k - w/2), y0=Math.round(-cy*k - 3.5*g);
   ctx.save(); if (p && p.fx===-1) ctx.scale(-1,1); ctx.fillStyle=col; let x=x0;
   for (const ch of String(str)){ if (ch===' '){ x+=4*g; continue; } const gl=FONT[ch]||FONT['?']; for (let r=0;r<7;r++) for (let c=0;c<5;c++) if (gl[r][c]==='#') ctx.fillRect(x+c*g, y0+r*g, g, g); x+=6*g; }
@@ -1728,6 +1733,7 @@ function spawnItem(id, x, y){
   if (cat==='r'){ let r=spawnRagdoll(t, x, y); const v=vehicleAt(x, y, 0.1); if (v){ const si=freeSeat(v, x, y); if (si>=0){ const nr=seatRagdoll(r, v, si); if (nr) r=nr; } else toast('NO FREE SEATS'); }
     selected={ent:r, idx:1}; return r; }
   if (cat==='v'){ const v=spawnProp(t, x, y); startDriving(v); return v; }
+  if (cat==='n'){ triggerNature(t, x, y); return null; }
   if (cat==='a'){
     const hit=pick(x, y, 20, e=>e.kind==='ragdoll');
     if (hit){ if (hit.ent.wear(t)) toast(hit.ent.name.toUpperCase()+' PUT ON '+PROPDEFS[t].name.toUpperCase()); return hit.ent; }
@@ -1865,7 +1871,7 @@ function clearScene(){
   for (const l of links.slice()) removeLink(l);
   for (const e of entities.slice()){ e.destroy(); }
   entities.length=0;
-  for (const p of parts) p.on=false; decals=[]; dHead=0; tracers.length=0; muzzles.length=0; flashes.length=0; arcs.length=0;
+  for (const p of parts) p.on=false; decals=[]; dHead=0; tracers.length=0; muzzles.length=0; flashes.length=0; arcs.length=0; clearNature();
 }
 
 /* ---------------------------------------------------------------
@@ -1942,17 +1948,18 @@ function noteImpact(b, other, sp, p){
   if (!prev || prev.dv<dv) impactQ.set(key, { ent:e, idx:ud.idx, dv, sp, pt:[p.x,p.y], om:matOf(other), oe:(ou && ou.ent) || null });
 }
 const crushQ = new Map();
-world.on('post-solve', function(contact, imp){
-  const ni=imp.normalImpulses[0] + (imp.normalImpulses[1]||0); if (ni<18) return;
-  const ba=contact.getFixtureA().getBody(), bb=contact.getFixtureB().getBody(); const ua=ba.getUserData(), ub=bb.getUserData();
-  for (const [u,o] of [[ua,ub],[ub,ua]]){
-    if (!u || !u.ent || u.ent.kind!=='ragdoll' || !o || !o.ent || o.ent.kind!=='prop' || o.ent.mass<60) continue;
-    const key=u.ent.id*32+u.idx, prev=crushQ.get(key); if (!prev || prev.ni<ni) crushQ.set(key, { e:u.ent, idx:u.idx, ni });
-  }
-});
+/* crushing: after each step, read the contact impulses on heavy props (no post-solve listener: that costs on every contact) */
+function scanCrush(){
+  for (const o of entities){ if (o.dead || o.kind!=='prop' || o.mass<60) continue;
+    for (const b of o.bodies){ if (!b || b.getType()!=='dynamic' || !b.isAwake()) continue;
+      for (let ce=b.getContactList(); ce; ce=ce.next){ const c=ce.contact; if (!c.isTouching()) continue; const u=ce.other.getUserData(); if (!u || !u.ent || u.ent.kind!=='ragdoll') continue;
+        const m=c.getManifold(); let ni=0; for (let i=0;i<m.pointCount;i++) ni+=m.points[i].normalImpulse; if (ni<18) continue;
+        const key=u.ent.id*32+u.idx, prev=crushQ.get(key); if (!prev || prev.ni<ni) crushQ.set(key, { e:u.ent, idx:u.idx, ni }); } } }
+}
 const IMPACT_T = 7.5;
 let soundBudget = 0;
 function processImpacts(){
+  scanCrush();
   for (const c of crushQ.values()){ const e=c.e; if (e.dead) continue; if (!e.crushAcc) e.crushAcc=new Float32Array(NPART);
     e.crushAcc[c.idx]+=(c.ni-18)*0.1; if (e.crushAcc[c.idx]>=8){ e.hurt(c.idx, e.crushAcc[c.idx]*IMPACT_MULT[c.idx], {}); e.crushAcc[c.idx]=0; } }
   crushQ.clear();
@@ -2122,6 +2129,119 @@ function powerScan(dt){
   for (const e of adj.keys()) if (e.kind==='ragdoll' && e.powered) e.electrocute(dt, 1);
 }
 
+
+/* ---------------------------------------------------------------
+   Forces of nature: lightning, tornado, earthquake (transient, not saved)
+   --------------------------------------------------------------- */
+const forces=[], bolts=[]; let skyFlash=0;
+function boltPath(x0,y0,x1,y1,jag){
+  const n=Math.max(6, Math.min(40, (Math.hypot(x1-x0,y1-y0)/0.45)|0)), pts=[[x0,y0]];
+  for (let i=1;i<n;i++){ const t=i/n; pts.push([lerp(x0,x1,t)+rand(-jag,jag)*(1-t*0.6), lerp(y0,y1,t)+rand(-0.12,0.12)]); }
+  pts.push([x1,y1]); return pts;
+}
+function lightning(x){
+  const v=visRange(); const top=Math.max(v.y1+2, 14);
+  let hit=null;
+  world.rayCast(Vec2(x, top+20), Vec2(x, -0.2), (fx, pt, n, fr)=>{ if (fx.isSensor()) return -1; hit={ fx, x:pt.x, y:pt.y, fr }; return fr; });
+  const hx=hit?hit.x:x, hy=hit?hit.y:0;
+  const main=boltPath(x+rand(-2.5,2.5), top, hx, hy, 0.55), br=[];
+  for (let k=0;k<4;k++){ const i=2+((Math.random()*(main.length-4))|0), p0=main[i]; br.push(boltPath(p0[0],p0[1], p0[0]+rand(-2.4,2.4), p0[1]-rand(1,3.5), 0.3)); }
+  bolts.push({ main, br, t:0.38, max:0.38 });
+  skyFlash=1; shake=Math.min(1.4, shake+0.7); Audio.thunder();
+  flashes.push({ x:hx, y:hy, t:0.3, max:0.3, r:7, col:'190,220,255' });
+  burst('spark', hx, hy, 26, 4.5);
+  const ud = hit ? hit.fx.getBody().getUserData() : null, e = ud && ud.ent;
+  const shockR=(r,dose)=>{ if (r.dead || (r.seat && !r.seat.veh.dead)) return; r.electrocute(1, dose); r.shockT=Math.max(r.shockT||0, dose>6?1.3:0.6); };
+  if (!e){ addDecal(hx, 0, '#1b1612', 0.9, true); burst('dust', hx, 0.05, 14, 3); }
+  else if (e.kind==='ragdoll'){
+    shockR(e, 9); const i=ud.idx; if (e.V.flammable){ e.char[i]=Math.min(1,e.char[i]+0.7); if (e.conn[1]) e.char[1]=Math.min(1,e.char[1]+0.35); }
+    e.ignite(7);
+  } else {
+    if (e.def.boom){ if (e.fuse<0 || e.fuse>0.1) e.fuse=0.03; }
+    else if (e.def.glass) queueAction(()=>{ if (!e.dead) e.shatter(); });
+    else if (e.flammable()) e.ignite();
+    // current runs through anything wired, and through metal into whoever's touching it
+    if (e.wired || e.def.elec) e.surgeT=2.2;
+    const metal = e.mat==='metal' || e.mat==='armour';
+    if (metal && !e.def.vehicle) for (const b of e.bodies) for (let ce=b.getContactList(); ce; ce=ce.next){ if (!ce.contact.isTouching()) continue; const o=ce.other.getUserData(); if (o && o.ent && o.ent.kind==='ragdoll') shockR(o.ent, 7); }
+  }
+  // splash: ground current and the shock wave
+  for (const o of entities){ if (o.dead) continue;
+    for (let i=0;i<o.bodies.length;i++){ const b=o.bodies[i]; if (!b || b.getType()!=='dynamic') continue; const c=b.getWorldCenter(); const dx=c.x-hx, dy=c.y-hy, d=Math.hypot(dx,dy); if (d>2.6) continue;
+      const f=1-d/2.6, m=b.getMass(); b.applyLinearImpulse(Vec2((dx/(d||1))*f*5*m, (0.6+f)*4*m*Math.min(1,f*2)), c, true); }
+    if (o.kind==='ragdoll' && o!==e){ const c=o.bodies[0].getWorldCenter(); if (Math.hypot(c.x-hx, c.y-hy)<1.6) shockR(o, 4); } }
+}
+function startTornado(x){
+  forces.push({ type:'tornado', x:clamp(x,-WALL_X+2,WALL_X-2), vx:rand(-1.5,1.5), t:0, life:11, sT:0 });
+  Audio.wind();
+}
+function startQuake(){
+  let q=forces.find(f=>f.type==='quake'); if (q){ q.t=Math.min(q.t,0.8); q.life=Math.max(q.life, q.t+6.5); return; }
+  forces.push({ type:'quake', t:0, life:7, rT:0, ph:rand(0,6) }); ground.setType('kinematic');
+}
+function endQuake(){ ground.setLinearVelocity(Vec2(0,0)); ground.setType('static'); ground.setTransform(Vec2(0,0),0); for (const e of entities) for (const b of e.bodies) if (b) b.setAwake(true); }
+function forceStep(dt){
+  for (let k=forces.length-1;k>=0;k--){ const f=forces[k]; f.t+=dt;
+    const st=Math.max(0, Math.min(1, f.t/1.2, (f.life-f.t)/1.5));
+    if (f.type==='tornado'){
+      f.vx += rand(-1,1)*dt*3 - (f.x/WALL_X)*dt*0.6; f.vx=clamp(f.vx,-2.6,2.6); f.x+=f.vx*dt;
+      if (f.x<-WALL_X+2){ f.x=-WALL_X+2; f.vx=Math.abs(f.vx); } if (f.x>WALL_X-2){ f.x=WALL_X-2; f.vx=-Math.abs(f.vx); }
+      const R=3.4, G=SETTINGS.gravity;
+      for (const e of entities){ if (e.dead || e.kind==='prop' && e.holder) continue;
+        const pull=clamp(Math.sqrt(260/Math.max(e.mass||1,1)),0.12,1)*st;
+        for (let i=0;i<e.bodies.length;i++){ const b=e.bodies[i]; if (!b || b.getType()!=='dynamic') continue; const c=b.getWorldCenter(); const dx=f.x-c.x, h=c.y, ad=Math.abs(dx);
+          if (ad>R || h>14) continue; const fall=1-ad/R, m=b.getMass(), v=b.getLinearVelocity();
+          let ax=(dx*7 - (v.x-f.vx)*1.6)*fall, ay=G*(0.55+0.85*fall)*(h<7?1:Math.max(0,1-(h-7)/3));
+          b.applyForceToCenter(Vec2(ax*m*pull, ay*m*pull), true); b.applyTorque(-b.getAngularVelocity()*b.getInertia()*0.5*fall + rand(-1,1)*b.getInertia()*8*fall*pull, true);
+          if (h>6 && Math.random()<dt*0.5*pull) b.applyLinearImpulse(Vec2(-Math.sign(dx||1)*rand(5,10)*m*pull, rand(0,3)*m*pull), c, true);
+          if (e.kind==='ragdoll' && fall>0.3 && pull>0.3) e.draggedT=Math.max(e.draggedT, 0.15); } }
+      if (Math.random()<dt*40*st) emit(f.x+rand(-1.6,1.6), rand(0,0.4), rand(-3,3), rand(1,5), rand(0.4,1), Math.random()<0.5?'#8b7d6b':'#a09482', rand(2,4), false, -0.4);
+      if ((f.sT-=dt)<=0){ f.sT=0.8; if (st>0.3) Audio.wind(); }
+    } else if (f.type==='quake'){
+      const w1=Math.PI*2*2.4, w2=Math.PI*2*3.7, A=st*(0.85+0.15*Math.sin(f.t*1.7+f.ph));
+      ground.setLinearVelocity(Vec2(A*0.2*w1*Math.cos(w1*f.t+f.ph) + A*0.06*w2*Math.cos(w2*f.t), A*0.045*w2*Math.cos(w2*f.t+1)));
+      shake=Math.max(shake, 0.35*A);
+      if ((f.rT-=dt)<=0){ f.rT=0.45; if (st>0.2) Audio.rumble(); for (const e of entities) for (const b of e.bodies) if (b) b.setAwake(true); }
+      if (Math.random()<dt*22*A){ const v=visRange(); emit(rand(v.x0,v.x1), 0.02, rand(-1,1), rand(1,3), rand(0.4,0.9), '#9a8f80', rand(2,3), false, -0.2); }
+    }
+    if (f.t>=f.life){ forces.splice(k,1); if (f.type==='quake') endQuake(); }
+  }
+  if (skyFlash>0) skyFlash=Math.max(0, skyFlash-dt*3.2);
+}
+function triggerNature(t, x, y){
+  if (t==='lightning') lightning(x);
+  else if (t==='tornado'){ startTornado(x); toast('TORNADO!'); }
+  else if (t==='quake'){ startQuake(); toast('EARTHQUAKE!'); }
+}
+function drawNature(){
+  for (const b of bolts){ const a=b.t/b.max;
+    const seg=(pts,glow,core)=>{ for (let n=1;n<pts.length;n++){ const p0=pts[n-1], p1=pts[n]; const x0=w2sx(p0[0]), y0=w2sy(p0[1]), x1=w2sx(p1[0]), y1=w2sy(p1[1]);
+      if (glow){ line(x0-1,y0,x1-1,y1,glow); line(x0+1,y0,x1+1,y1,glow); line(x0,y0-1,x1,y1-1,glow); } line(x0,y0,x1,y1,core); } };
+    ctx.globalAlpha=Math.min(1, a*1.6); for (const p of b.br) seg(p, null, '#a9d3ff'); seg(b.main, '#6fb6ff', '#ffffff'); ctx.globalAlpha=1;
+    const e=b.main[b.main.length-1]; lights.push([e[0], e[1], 4, 2.2*a, '190,220,255']); }
+  for (const f of forces){ if (f.type!=='tornado') continue; const st=Math.max(0, Math.min(1, f.t/1.2, (f.life-f.t)/1.5)); if (st<=0) continue;
+    const z=cam.z, step=0.3;
+    for (let h=0; h<13; h+=step){ const w=0.35+h*0.3+Math.sin(h*1.3+animT*4)*0.08, cx=f.x+Math.sin(h*0.55-animT*3.2)*0.12*h;
+      const x0=Math.round(w2sx(cx-w)), x1=Math.round(w2sx(cx+w)), y0=Math.round(w2sy(h+step)), hh=Math.max(1,Math.round(step*z));
+      ctx.fillStyle='rgba(108,112,118,'+(0.34*st*(1-h/16)).toFixed(3)+')'; ctx.fillRect(x0,y0,x1-x0,hh);
+      const sw=((h*2.3+animT*9)%(2*w))-w; ctx.fillStyle='rgba(66,70,76,'+(0.4*st).toFixed(3)+')'; ctx.fillRect(Math.round(w2sx(cx+sw)), y0, Math.max(1,Math.round(z*0.12)), hh);
+      const sw2=((h*1.7-animT*7)%(2*w)+2*w)%(2*w)-w; ctx.fillStyle='rgba(200,202,206,'+(0.25*st).toFixed(3)+')'; ctx.fillRect(Math.round(w2sx(cx+sw2)), y0, Math.max(1,Math.round(z*0.06)), hh); }
+  }
+}
+function drawSkyFlash(){ if (skyFlash>0){ ctx.fillStyle='rgba(235,245,255,'+(skyFlash*skyFlash*0.55).toFixed(3)+')'; ctx.fillRect(0,0,W,H); } }
+function clearNature(){ const q=forces.some(f=>f.type==='quake'); forces.length=0; bolts.length=0; skyFlash=0; if (q || ground.getType()!=='static') endQuake(); }
+function drawNaturePreview(t, w, h){
+  if (t==='lightning'){ ctx.fillStyle='#3b4250'; ctx.fillRect(0,0,w,12); ctx.fillStyle='#545c6b'; ctx.fillRect(4,3,14,6); ctx.fillRect(14,1,14,7);
+    ctx.fillStyle='#ffe56a'; for (const [x,y] of [[18,10],[17,12],[16,14],[15,16],[14,18],[15,19],[16,19],[17,19],[18,19],[17,21],[16,23],[15,25],[14,27],[13,29],[12,31]]) ctx.fillRect(x,y,3,2);
+    ctx.fillStyle='#fff'; for (const [x,y] of [[18,10],[16,14],[14,18],[17,20],[15,25],[13,29]]) ctx.fillRect(x+1,y,1,2); return; }
+  if (t==='tornado'){ for (let y=4;y<36;y+=3){ const ww=Math.round(3+(36-y)*0.55), cx=17+Math.round(Math.sin(y*0.35)*2); ctx.fillStyle=y%2?'#8b9098':'#6c7178'; ctx.fillRect(cx-ww,y,ww*2,3); ctx.fillStyle='#c7cace'; ctx.fillRect(cx-ww+((y*3)%(ww*2||1)),y,2,3); }
+    ctx.fillStyle='#8b7d6b'; ctx.fillRect(8,36,18,2); return; }
+  if (t==='quake'){ ctx.fillStyle='#6f5a44'; ctx.fillRect(0,24,w,h-24); ctx.fillStyle='#8a7258'; ctx.fillRect(0,24,w,3);
+    ctx.fillStyle='#2a2119'; for (const [x,y] of [[16,24],[17,26],[15,28],[16,30],[18,31],[19,33],[17,35],[13,29],[11,30],[21,30],[23,29]]) ctx.fillRect(x,y,2,2);
+    ctx.fillStyle='#a8692f'; ctx.fillRect(4,14,8,8); ctx.fillStyle='#7a4a20'; ctx.fillRect(4,14,8,1); ctx.fillStyle='#c23a2e'; ctx.fillRect(22,12,6,10);
+    ctx.fillStyle='#d8d2c6'; for (const [x,y] of [[2,12],[13,13],[20,10],[29,11]]) ctx.fillRect(x,y,2,1); return; }
+}
+
 /* ---------------------------------------------------------------
    Camera & canvas
    --------------------------------------------------------------- */
@@ -2173,7 +2293,8 @@ function gridLines(col, hl, sx, sy, offRow){
 function drawBackground(){
   const th=SETTINGS.theme;
   if (th==='factory') bgFactory(); else if (th==='warehouse') bgWarehouse(); else if (th==='outdoor') bgOutdoor(); else bgLab();
-  drawFloor(th); drawSideWalls(th);
+  const gp=ground.getPosition(), cx=cam.x, cy=cam.y; cam.x-=gp.x; cam.y-=gp.y;
+  try { drawFloor(th); drawSideWalls(th); } finally { cam.x=cx; cam.y=cy; }
 }
 function bgLab(){
   ctx.fillStyle='#d8d2c6'; ctx.fillRect(0,0,W,H);
@@ -2629,6 +2750,7 @@ function drawItemPreview(canvasEl, id){
   withCtx(g, ()=>{
     W=w; H=h;
     if (cat==='r'){ const stub=makeStub(t,1,1); const z=(h-5)/1.86; drawRagdoll(stub, {ox:w/2, oy:h-3, z}, 1, restTransforms(t,0,0,1,1)); return; }
+    if (cat==='n'){ drawNaturePreview(t, w, h); return; }
     if (t==='bricks'){ const z=(w-6)/1.25; VIEW_CUR={ox:w/2, oy:h*0.72, z}; const st={def:PROPDEFS.brick, type:'brick', scale:1, preview:true};
       for (let row=0;row<3;row++) for (let c=0;c<3-row;c++) drawProp(st, (c-(2-row)/2)*0.41, 0.1+row*0.205, 0, z); return; }
     const pid=itemProp(id), d=PROPDEFS[pid], bb=propBB(d); const rot=(bb.w/bb.h>3.2 && !d.noTileRot) ? 0.5 : 0;
@@ -2676,9 +2798,10 @@ const ITEMS = {
   machines: [['k:battery','Battery'],['k:lever','Lever'],['k:button','Button'],['k:shockplate','Shock Plate'],['k:motor','Motor'],['k:piston','Piston'],
           ['k:spring','Spring'],['k:conveyor','Conveyor'],['k:saw','Saw Arm'],['k:pulley','Pulley'],['k:weight','500KG Weight']],
   vehicles: [['v:car','Car'],['v:truck','Armoured Truck']],
+  nature: [['n:lightning','Lightning'],['n:tornado','Tornado'],['n:quake','Earthquake']],
 };
 const CATS = [['entities','ENTITIES','person'],['accessories','ACCESSORIES','hat'],['melee','MELEE','sword'],['firearms','FIREARMS','gun'],
-  ['explosives','EXPLOSIVES','bomb'],['syringes','SYRINGES','syringe'],['props','PROPS','cube'],['machines','MACHINES','batt'],['vehicles','VEHICLES','car'],['saved','SAVED','disk']];
+  ['explosives','EXPLOSIVES','bomb'],['syringes','SYRINGES','syringe'],['props','PROPS','cube'],['machines','MACHINES','batt'],['vehicles','VEHICLES','car'],['nature','NATURE','cloud'],['saved','SAVED','disk']];
 function itemName(id){ for (const k in ITEMS) for (const it of ITEMS[k]) if (it[0]===id) return it[1]; return id; }
 function toast(msg, ms){
   const t=$('toast'); setPx(t, msg, window.innerWidth<560?1.5:2); t.classList.add('show'); clearTimeout(toast._t); toast._t=setTimeout(()=>t.classList.remove('show'), ms||1800);
@@ -2833,6 +2956,7 @@ function openSettings(){
       g.appendChild(t);
     }
     const hint=document.createElement('div'); hint.style.padding='12px 4px 2px'; setPx(hint,'KEYS: SPACE 1-8 F E DEL CTRL+Z/Y/D',1,'#8b939c'); p.appendChild(hint);
+    const hint2=document.createElement('div'); hint2.style.padding='4px 4px 2px'; setPx(hint2,'DRIVING: ARROWS, DOWN = BRAKE, H = HORN',1,'#8b939c'); p.appendChild(hint2);
   });
 }
 function openSaveModal(){
@@ -3175,6 +3299,7 @@ function tick(now){
       processImpacts();
       fireSpread(STEP);
       powerScan(STEP);
+      forceStep(STEP);
       while (actionQueue.length) actionQueue.shift()();
       acc-=STEP; n++;
     }
@@ -3183,7 +3308,7 @@ function tick(now){
     animT += dtR*ts;
   } else { acc=0; while (actionQueue.length) actionQueue.shift()(); }
   for (let i=entities.length-1;i>=0;i--){ const e=entities[i]; const b=e.bodies[e.kind==='ragdoll'?1:0]; if (b && b.getPosition().y < -30) deleteEntity(e); }
-  for (const arr of [tracers, muzzles, flashes, arcs]){ for (const t of arr) t.t-=dtR; for (let i=arr.length-1;i>=0;i--) if (arr[i].t<=0) arr.splice(i,1); }
+  for (const arr of [tracers, muzzles, flashes, arcs, bolts]){ for (const t of arr) t.t-=dtR; for (let i=arr.length-1;i>=0;i--) if (arr[i].t<=0) arr.splice(i,1); }
   shake=Math.max(0, shake-dtR*2.2);
   if (drive.veh){ if (drive.veh.dead) stopDriving(); else if (!drag.pan && !drag.pinch){ const c=drive.veh.bodies[0].getWorldCenter(), v=drive.veh.bodies[0].getLinearVelocity(), kf=Math.min(1, dtR*3.5);
     cam.x += (c.x + clamp(v.x*0.35,-4,4) - cam.x)*kf; cam.y += (Math.max(c.y+0.8, 3) - cam.y)*kf; } }
@@ -3217,7 +3342,9 @@ function renderScene(){
   drawLinks(showAll);
   drawParticles();
   drawFX();
+  drawNature();
   drawLights();
+  drawSkyFlash();
   if (SETTINGS.joints) drawJointsDebug();
   if (drag.joint && drag.ent && !drag.ent.dead){
     const a=drag.joint.getAnchorB(), t=drag.joint.getTarget();
